@@ -1,79 +1,171 @@
 const fs = require('fs');
 const path = require('path');
-const dataPath = path.join(__dirname, 'events.json');
+
+const dataDirArg = process.argv.find((arg) => arg.startsWith('--calendar-data-dir='));
+const dataDir = dataDirArg
+    ? dataDirArg.slice('--calendar-data-dir='.length)
+    : __dirname;
+const dataPath = path.join(dataDir, 'events.json');
+
+if (!fs.existsSync(dataDir)) {
+    try { fs.mkdirSync(dataDir, { recursive: true }); } catch (e) { /* ignore */ }
+}
+
+const legacyPath = path.join(__dirname, 'events.json');
+if (!fs.existsSync(dataPath) && fs.existsSync(legacyPath)) {
+    try { fs.copyFileSync(legacyPath, dataPath); } catch (e) { /* ignore */ }
+}
 
 let events = {};
 if (fs.existsSync(dataPath)) {
     try { events = JSON.parse(fs.readFileSync(dataPath, 'utf8')); } catch (e) { events = {}; }
 }
+if (!events || typeof events !== 'object' || Array.isArray(events)) events = {};
 
+// Async debounced save - memory update first (0 ms), write disk in background
+let saveTimeout = null;
 function saveEvents() {
-    fs.writeFileSync(dataPath, JSON.stringify(events, null, 2));
+    clearTimeout(saveTimeout);
+    saveTimeout = setTimeout(() => {
+        fs.writeFile(dataPath, JSON.stringify(events, null, 2), (err) => {
+            if (err) console.error('Gagal menyimpan event:', err);
+        });
+    }, 200);
 }
 
-let currentDate = new Date();
-let currentYear = currentDate.getFullYear();
-let currentMonth = currentDate.getMonth();
+// Flush disk if app quits
+window.addEventListener('beforeunload', () => {
+    clearTimeout(saveTimeout);
+    try {
+        fs.writeFileSync(dataPath, JSON.stringify(events, null, 2));
+    } catch (e) { /* ignore */ }
+});
+
+const monthNames = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'
+];
+
+function formatLocalDate(year, monthIndex, day) {
+    return `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+const now = new Date();
+const todayYear = now.getFullYear();
+const todayMonth = now.getMonth();
+const todayDay = now.getDate();
+const todayStr = formatLocalDate(todayYear, todayMonth, todayDay);
+
+let currentYear = todayYear;
+let currentMonth = todayMonth;
 let selectedDate = null;
 
-const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthTitleEl = document.getElementById('month-year-title');
+const gridEl = document.getElementById('days-grid');
+const selectedTitleEl = document.getElementById('selected-date-title');
+const eventListEl = document.getElementById('event-list');
+const eventInputEl = document.getElementById('event-input');
+const addBtnEl = document.getElementById('add-btn');
 
 function renderCalendar() {
-    document.getElementById('month-year-title').innerText = `${monthNames[currentMonth]} ${currentYear}`;
-    const grid = document.getElementById('days-grid');
-    grid.innerHTML = '';
+    monthTitleEl.textContent = `${monthNames[currentMonth]} ${currentYear}`;
+    gridEl.innerHTML = '';
 
     const firstDayIndex = new Date(currentYear, currentMonth, 1).getDay();
     const totalDays = new Date(currentYear, currentMonth + 1, 0).getDate();
-    const todayStr = new Date().toISOString().split('T')[0];
 
     for (let i = 0; i < firstDayIndex; i++) {
-        grid.appendChild(document.createElement('div'));
+        gridEl.appendChild(document.createElement('div'));
     }
 
     for (let i = 1; i <= totalDays; i++) {
         const dayDiv = document.createElement('div');
         dayDiv.className = 'day';
-        dayDiv.innerText = i;
+        dayDiv.textContent = i;
 
-        const dateStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(i).padStart(2, '0')}`;
+        const dateStr = formatLocalDate(currentYear, currentMonth, i);
+        dayDiv.dataset.date = dateStr;
 
         if (dateStr === todayStr) dayDiv.classList.add('today');
         if (dateStr === selectedDate) dayDiv.classList.add('selected');
         if (events[dateStr] && events[dateStr].length > 0) dayDiv.classList.add('has-event');
 
-        dayDiv.onclick = () => selectDate(dateStr, i);
-        grid.appendChild(dayDiv);
+        dayDiv.onclick = () => selectDate(dateStr, i, currentMonth, currentYear);
+        gridEl.appendChild(dayDiv);
     }
 }
 
-function selectDate(dateStr, dayNum) {
+function selectDate(dateStr, dayNum, monthIndex, yearNum) {
+    if (selectedDate) {
+        const prevSelectedEl = gridEl.querySelector(`.day[data-date="${selectedDate}"]`);
+        if (prevSelectedEl) prevSelectedEl.classList.remove('selected');
+    }
+
     selectedDate = dateStr;
-    document.getElementById('selected-date-title').innerText = `${dayNum} ${monthNames[currentMonth]} ${currentYear}`;
-    renderCalendar();
+    const curSelectedEl = gridEl.querySelector(`.day[data-date="${dateStr}"]`);
+    if (curSelectedEl) curSelectedEl.classList.add('selected');
+
+    selectedTitleEl.textContent = `${dayNum} ${monthNames[monthIndex]} ${yearNum}`;
     renderEvents();
+    eventInputEl.focus();
 }
 
 function renderEvents() {
-    const list = document.getElementById('event-list');
-    list.innerHTML = '';
+    eventListEl.innerHTML = '';
     if (!selectedDate || !events[selectedDate]) return;
 
     events[selectedDate].forEach((ev, index) => {
         const item = document.createElement('div');
         item.className = 'event-item';
-        item.innerHTML = `<span>${ev}</span><button onclick="deleteEvent('${selectedDate}', ${index})">×</button>`;
-        list.appendChild(item);
+
+        const textSpan = document.createElement('span');
+        textSpan.textContent = ev;
+
+        const delBtn = document.createElement('button');
+        delBtn.textContent = '×';
+        delBtn.onclick = () => deleteEvent(index);
+
+        item.appendChild(textSpan);
+        item.appendChild(delBtn);
+        eventListEl.appendChild(item);
     });
 }
 
-window.deleteEvent = function(dateStr, index) {
-    events[dateStr].splice(index, 1);
-    if (events[dateStr].length === 0) delete events[dateStr];
+function updateDayBadge(dateStr) {
+    const dayEl = gridEl.querySelector(`.day[data-date="${dateStr}"]`);
+    if (!dayEl) return;
+    const hasAny = events[dateStr] && events[dateStr].length > 0;
+    dayEl.classList.toggle('has-event', !!hasAny);
+}
+
+function deleteEvent(index) {
+    if (!selectedDate || !events[selectedDate]) return;
+    events[selectedDate].splice(index, 1);
+    if (events[selectedDate].length === 0) delete events[selectedDate];
+
     saveEvents();
-    renderCalendar();
+    updateDayBadge(selectedDate);
     renderEvents();
 }
+
+function addEvent() {
+    if (!selectedDate) return alert('Pilih tanggal terlebih dahulu!');
+    const val = eventInputEl.value.trim();
+    if (!val) return;
+
+    if (!events[selectedDate]) events[selectedDate] = [];
+    events[selectedDate].push(val);
+    eventInputEl.value = '';
+
+    saveEvents();
+    updateDayBadge(selectedDate);
+    renderEvents();
+}
+
+addBtnEl.onclick = addEvent;
+eventInputEl.addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') addEvent();
+});
 
 document.getElementById('prev-btn').onclick = () => {
     currentMonth--;
@@ -81,7 +173,7 @@ document.getElementById('prev-btn').onclick = () => {
         currentMonth = 11;
         currentYear--;
     }
-    renderCalendar();
+    onMonthNavigated();
 };
 
 document.getElementById('next-btn').onclick = () => {
@@ -90,26 +182,16 @@ document.getElementById('next-btn').onclick = () => {
         currentMonth = 0;
         currentYear++;
     }
-    renderCalendar();
+    onMonthNavigated();
 };
 
-document.getElementById('add-btn').onclick = () => {
-    if (!selectedDate) return alert('Pilih tanggal terlebih dahulu!');
-    const input = document.getElementById('event-input');
-    const val = input.value.trim();
-    if (!val) return;
-
-    if (!events[selectedDate]) events[selectedDate] = [];
-    events[selectedDate].push(val);
-    input.value = '';
-    
-    saveEvents();
+function onMonthNavigated() {
+    selectedDate = null;
+    selectedTitleEl.textContent = 'Event';
+    eventListEl.innerHTML = '';
     renderCalendar();
-    renderEvents();
-};
+}
 
-document.getElementById('event-input').addEventListener('keypress', (e) => {
-    if (e.key === 'Enter') document.getElementById('add-btn').click();
-});
-
+// Initial boot: render calendar, auto-select today, focus input
 renderCalendar();
+selectDate(todayStr, todayDay, todayMonth, todayYear);
